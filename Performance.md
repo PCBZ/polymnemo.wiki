@@ -3,12 +3,17 @@
 Measured findings that shaped the design. Each entry records what was measured,
 when, and how to reproduce it — numbers go stale, so re-run rather than trust.
 
-## Read payload — the embedding column (#89)
+## Read payload — the embedding column
+
+> **Issue** [#89](https://github.com/PCBZ/polymnemo/issues/89) ·
+> **PR** [#103](https://github.com/PCBZ/polymnemo/pull/103) ·
+> **Harness** [`scripts/measure_read_bytes.py`](https://github.com/PCBZ/polymnemo/blob/main/scripts/measure_read_bytes.py)
 
 Every memory carries a 384-dim `embedding`. It is needed to **write** a memory
 and to **rank** a search, but never to render a result — so fetching it on read
-paths is pure waste. #89 drops it from `get` / `search` / `list_memories` /
-`get_session` with SQLAlchemy's `defer()`.
+paths is pure waste. [#89](https://github.com/PCBZ/polymnemo/issues/89) drops it
+from `get` / `search` / `list_memories` / `get_session` with SQLAlchemy's
+`defer()`.
 
 ![read payload before and after deferring](img/read-payload.png)
 
