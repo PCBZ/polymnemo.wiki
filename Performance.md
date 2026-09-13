@@ -6,8 +6,7 @@ when, and how to reproduce it — numbers go stale, so re-run rather than trust.
 ## Read payload — the embedding column
 
 > **Issue** [#89](https://github.com/PCBZ/polymnemo/issues/89) ·
-> **PR** [#103](https://github.com/PCBZ/polymnemo/pull/103) ·
-> **Harness** [`scripts/measure_read_bytes.py`](https://github.com/PCBZ/polymnemo/blob/main/scripts/measure_read_bytes.py)
+> **PR** [#103](https://github.com/PCBZ/polymnemo/pull/103)
 
 Every memory carries a 384-dim `embedding`. It is needed to **write** a memory
 and to **rank** a search, but never to render a result — so fetching it on read
@@ -78,23 +77,38 @@ Two details that a first cut gets wrong:
 > deferring; use the harness for numbers. Tracked as
 > [#116](https://github.com/PCBZ/polymnemo/issues/116).
 
-### Reproducing
+### Redoing it
 
-Needs a pgvector Postgres with the schema applied — `deploy/terraform/test`
-provisions one as a copy-on-write branch of prod (see that root's README).
+Measured ad hoc — there is no committed harness, deliberately. The technique is
+the snippet below: point it at a pgvector Postgres with the schema applied, run
+it once per branch, and diff the totals.
 
-```sh
-export POLYMNEMO_DATABASE_URL="$(cd deploy/terraform/test && terraform output -raw database_url)"
+```python
+from sqlalchemy import event
+from polymnemo.store.postgres import PostgresStore
+import psycopg
 
-git checkout main
-python scripts/measure_read_bytes.py --out before.json
+store = PostgresStore(DSN, shared_namespaces=[])
+seen = []
+event.listen(
+    store._engine, "before_cursor_execute",
+    lambda conn, cur, stmt, params, ctx, many:
+        seen.append((stmt, params)) if stmt.lstrip().upper().startswith("SELECT") else None,
+)
 
-git checkout <the branch under test>
-python scripts/measure_read_bytes.py --out after.json
+store.list_memories("someone", "some-namespace", limit=20)   # or search / get / get_session
+stmt, params = seen[-1]
 
-python scripts/plot_read_payload.py before.json after.json -o read-payload.png
+with psycopg.connect(DSN) as c, c.cursor() as cur:
+    cur.execute(f"SELECT x.* FROM ({stmt}) x LIMIT 0", params)
+    returned = [d.name for d in cur.description]
+    cur.execute(
+        f"SELECT count(*), sum(pg_column_size(x.*)) FROM ({stmt}) x", params
+    )
+    print(cur.fetchone(), "embedding returned:" , "embedding" in returned)
 ```
 
-The harness seeds its own namespace and deletes it afterwards (`--keep` to inspect
-the rows). Cases live in `scripts/read_payload_cases.csv` — add rows there to widen
-the sweep.
+Seed a namespace first — payload size depends on a column's width, not its
+values, so a fixed dummy vector is fine and no embedding model is needed.
+`deploy/terraform/test` provisions a suitable database as a copy-on-write branch
+of prod (see that root's README).
