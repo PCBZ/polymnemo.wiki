@@ -22,5 +22,6 @@ No generative-LLM tax · original text stays human-readable · shared by design.
 - **[[Implementation Plan]]** — tech stack, data model, tool surface, pluggable layers, roadmap, risks.
 - **[[Architecture]]** — diagram and data flow.
 - **[[Roadmap]]** — phases mapped to milestones and issues.
+- **[[Performance]]** — measured findings that shaped the design, and how to reproduce them.
 
 Work is tracked as GitHub [Issues](https://github.com/PCBZ/polymnemo/issues) grouped by [Milestones](https://github.com/PCBZ/polymnemo/milestones) (one per phase).
