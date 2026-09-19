@@ -112,3 +112,162 @@ Seed a namespace first — payload size depends on a column's width, not its
 values, so a fixed dummy vector is fine and no embedding model is needed.
 `deploy/terraform/test` provisions a suitable database as a copy-on-write branch
 of prod (see that root's README).
+
+## Container cost — idle time, not compute
+
+> **PR** [#146](https://github.com/PCBZ/polymnemo/pull/146)
+
+The Azure bill was flat at ~$4.5/day while the service had no users. Container
+Apps Consumption bills the time a replica is *alive*, and `cooldownPeriod`
+keeps it alive after the last request — so the bill tracks the arrival pattern
+of traffic, not the work done.
+
+### What the traffic actually is
+
+24h of production, 807 requests:
+
+| status | count | what it is |
+|---|---|---|
+| 401 | 505 | unauthenticated `/mcp` — MCP directory crawlers and OAuth discovery |
+| 200 | 155 | |
+| 404 | 117 | `robots.txt`, `.well-known/glama.json`, `agent-card.json` probes |
+| 405 | 28 | |
+| 202 | 1 | |
+
+**Attributed tool calls: 0.** `warm_up()` is not called at startup and the model
+loads lazily in `embed_query` / `embed_documents`, so the embedding model was
+never loaded during this window. Nothing in the 24h touched the expensive path.
+
+### The cooldown is the cost
+
+Gaps between consecutive requests:
+
+| | |
+|---|---|
+| gaps | 806 |
+| median | 38s |
+| p90 | 337s |
+| max | 642s |
+
+| gap band | count | total |
+|---|---|---|
+| ≤60s | 446 | |
+| 60–120s | 104 | |
+| **120–300s** | **159** | **8.5 h** |
+| >300s | 97 | |
+
+Active time simulated as `Σ min(gap, cooldown) + cooldown`:
+
+| cooldown | active/day | cold starts/day |
+|---|---|---|
+| **300s** (was) | 20.4 h | 97 |
+| 120s | 12.3 h | — |
+| **60s** (now) | 7.1 h | 360 |
+| 30s | 3.8 h | 420 |
+
+Two independent checks on that simulation:
+
+- **Azure's own `Replicas` metric**: ≥1 replica in 1325 of 1440 one-minute
+  buckets — **22.1 h/day**. The simulation predicts 20.4 h, so it is
+  conservative by 8%.
+- **Distinct one-minute bins containing a request**: 417 = **7.0 h**, against
+  7.1 h from the simulation at `cooldown = 60`. Two unrelated computations,
+  1.4% apart.
+
+The number that frames the problem:
+
+```
+container alive           22.1 h
+minutes with any request   7.0 h
+──────────────────────────────────
+alive with zero requests  15.1 h   (68% of billed time)
+```
+
+807 requests at ~0.17s warm is roughly **2.3 minutes** of actual compute inside
+22.1 billed hours.
+
+### Sizing: CPU is the constraint, memory is not
+
+| | |
+|---|---|
+| memory | peak 135 MB, avg 130 MB (of 2Gi) |
+| cpu | p50 0.002 · p90 0.185 · p95 0.218 · p99 0.995 · max 0.999 · avg 0.0067 |
+
+| threshold | 5-min buckets over it |
+|---|---|
+| >0.5 vCPU | 7 / 288 (2.4%) |
+| >0.8 vCPU | 5 / 288 (1.7%) |
+| >0.9 vCPU | 5 / 288 (1.7%) |
+
+**It saturates the full vCPU**, so true demand is ≥1.0 and not measurable from
+inside the cap — but only in 1.7% of buckets, and since no tool call ran in this
+window those spikes are container/import startup, not model initialisation.
+p95 at 0.218 is what the steady state looks like, comfortably under 0.5.
+
+> An earlier revision of this analysis recorded `peak 0.402 of 1 vCPU (40%)` and
+> argued 0.5 vCPU would sit at ~80%. **That does not reproduce** — it saturates.
+> The conclusion (0.5 vCPU is safe) survives, but on different grounds: the p95,
+> and the fact that saturation happens at startup rather than while serving.
+
+### Scaling out does not apply
+
+`max_replicas` is 3. Observed replica count over 24h: **1, in 288 of 288 five-minute
+buckets** — it has never scaled to 2. Average CPU is 0.0067 vCPU and requests
+arrive a median 38s apart, so there is no concurrency to spread.
+
+Horizontal scale would not help the one slow path either: model initialisation is
+single-threaded inside one process serving one request, so a request's latency is
+bounded by the vCPU of the replica handling it. Replicas buy throughput, not
+latency — and three 0.5 vCPU replicas alive at once bill 50% more than one at 1.0.
+
+*Measured 2026-09-18 · `polymnemo` on Azure Container Apps Consumption, westus2 · 24h window*
+
+### Redoing it
+
+Request arrivals and the gap simulation, against the Log Analytics workspace
+(`customerId` from `az monitor log-analytics workspace list`):
+
+```kusto
+ContainerAppConsoleLogs_CL
+| where TimeGenerated > ago(24h) and ContainerAppName_s == 'polymnemo'
+| where Log_s has 'HTTP/1.1'
+| order by TimeGenerated asc
+| extend gap = datetime_diff('second', TimeGenerated, prev(TimeGenerated))
+| where isnotnull(gap) and gap >= 0
+| summarize
+    active_300h = round((sum(min_of(gap,300))+300)/3600.0, 1),
+    active_60h  = round((sum(min_of(gap,60))+60)/3600.0, 1),
+    coldstarts_300 = countif(gap>300),
+    coldstarts_60  = countif(gap>60)
+```
+
+Busy minutes, the cross-check on the simulation:
+
+```kusto
+ContainerAppConsoleLogs_CL
+| where TimeGenerated > ago(24h) and ContainerAppName_s == 'polymnemo'
+| where Log_s has 'HTTP/1.1'
+| summarize reqs=count() by bin(TimeGenerated, 1m)
+| summarize busy_minutes = count(), total_requests = sum(reqs)
+```
+
+Replica uptime and resource use come from Azure Monitor, not the logs — this is
+the independent half, so do not skip it:
+
+```bash
+RID=$(az containerapp show -n polymnemo -g polymnemo-rg --query id -o tsv)
+az monitor metrics list --resource "$RID" --metric Replicas --interval PT1M \
+  --start-time "$(date -u -v-24H '+%Y-%m-%dT%H:%M:%SZ')" \
+  --end-time "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --aggregation Maximum
+```
+
+Swap `Replicas` for `UsageNanoCores` (÷1e9 for vCPU) or `WorkingSetBytes`.
+
+**The cost side is the gap.** This subscription returns null costs from
+`az consumption usage list`, and the `costmanagement` CLI extension is not
+installed — so the hours above are measured, but their conversion to dollars is
+not. Install that extension before quoting a figure.
+
+**60s is fitted to crawler traffic, not users.** There were no real sessions in
+this window, so there is no session-gap distribution to fit. Re-run the gap query
+once there are, and re-tune.
