@@ -271,3 +271,69 @@ not. Install that extension before quoting a figure.
 **60s is fitted to crawler traffic, not users.** There were no real sessions in
 this window, so there is no session-gap distribution to fit. Re-run the gap query
 once there are, and re-tune.
+
+## Content scanning — what the RSP seam costs
+
+> **Issue** [#158](https://github.com/PCBZ/polymnemo/issues/158) ·
+> **PR** [#162](https://github.com/PCBZ/polymnemo/pull/162)
+
+One plugin invocation is one subprocess (RSP Q6: one call is one process), and
+a plugin that wraps a detector spawns that too — so a real scanner costs **two
+process spawns per chunk**. These figures isolate the protocol's own floor by
+running a plugin that parses the request and answers `ALLOW` without looking at
+anything.
+
+| | |
+|---|---|
+| startup handshake, 1 plugin | **40.0 ms** (p50 of 5; 37.8–40.7) |
+| per chunk, p50 | **41.6 ms** (40.9–41.8) |
+| 2-chunk write | **123.1 ms** |
+| `build_context()`, guard unset | 756 ms |
+| `build_context()`, guard set | 777 ms |
+
+*Measured 2026-10-19 · local, Apple Silicon · a do-nothing Python plugin · for
+scale, `recall` warm is 168 ms and `remember` cold is 4166 ms*
+
+### What it means
+
+**An unconfigured deployment pays nothing, and that is verified rather than
+assumed.** With `POLYMNEMO_RSP_CONFIG` unset, `rsp` is never imported —
+`"rsp" in sys.modules` is `False` after `build_context()`. The package is an
+opt-in extra, so it is not installed either.
+
+**The cold-start cost is negligible in aggregate.** 40 ms per plugin against
+~338 cold starts a day is about 13 seconds of added startup per day. Real, and
+not worth optimising.
+
+**The per-chunk cost is the one that matters, and it lands on writes.** 41.6 ms
+is the floor on a fast laptop with a plugin that does no work. A real detector
+adds its own spawn, and 0.5 vCPU adds more, so the deployed figure will be
+several times this.
+
+**That cost is more acceptable than it first looks, because of where it sits.**
+The guard is on `remember` and `save_session`, not on `recall`. Writes are rare
+here — a 24h window in September recorded 807 requests and **zero** attributed
+tool calls — and a write is not latency-critical the way a read is. Comparing
+41.6 ms against the 168 ms *read* baseline is the wrong comparison, and an
+earlier draft of this analysis made it.
+
+**The same arithmetic argues the opposite for `on_retrieve` (#159).** There the
+cost multiplies by the result set — `recall` defaults to 8 and `list_memories`
+to 20 — and lands on the hot path. Two spawns per returned row would dominate
+the call.
+
+### Still outstanding
+
+These need a deployment and are not in the table above:
+
+- image size with the gitleaks binary added
+- cold start measured on Container Apps rather than a laptop
+- peak memory against the 135 MB that made 1 GiB safe
+- the real detector's own cost, on top of this floor
+
+### Redoing it
+
+Point `POLYMNEMO_RSP_CONFIG` at a config naming `tests/rsp_fake_plugin.py`, and
+time `RSPGuard(...)` for the handshake and `guard.inspect([...])` per chunk. The
+plugin answers `ALLOW` without inspecting content, so what is left is transport:
+spawn, write one JSON object, read one back, reap.
