@@ -322,6 +322,25 @@ cost multiplies by the result set — `recall` defaults to 8 and `list_memories`
 to 20 — and lands on the hot path. Two spawns per returned row would dominate
 the call.
 
+### With the two shipped scanners
+
+Measured once they existed (#163), 12 runs each, same machine:
+
+| plugins | spawns per chunk | per chunk p50 |
+|---|---|---|
+| polymnemo-tokens | 1 | **40.8 ms** |
+| gitleaks | 2 | **78.0 ms** |
+| both | 3 | **118.4 ms** |
+
+**Strictly additive, at about 40 ms a spawn — so plugins run sequentially, not
+concurrently.** That answers the question the earlier floor left open, and it is
+the number that decides how many scanners are worth running: a third plugin
+costs as much as the first.
+
+gitleaks is two spawns because the plugin wraps the binary. Its figure here is
+pessimistic: the stub standing in for the binary is a Python process, and the
+real gitleaks is Go, which starts faster.
+
 ### Still outstanding
 
 These need a deployment and are not in the table above:
