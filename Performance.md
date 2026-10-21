@@ -341,6 +341,25 @@ gitleaks is two spawns because the plugin wraps the binary. Its figure here is
 pessimistic: the stub standing in for the binary is a Python process, and the
 real gitleaks is Go, which starts faster.
 
+### What is not scanned
+
+The contents of uploaded files. Media goes to object storage under a presigned
+URL, so the bytes never pass through the server and no hook can see them. The
+description beside a file is scanned like any other text; the file is not.
+
+Decided rather than overlooked ([#160](https://github.com/PCBZ/polymnemo/issues/160)):
+
+- the bytes would have to be fetched back out of object storage to be read, so
+  it could only ever be detect-and-delete, not prevention
+- the realistic case is a screenshot of a terminal, which a text scanner cannot
+  read at all — catching it would need OCR, not better rules
+- media defaults to a private namespace, unlike text, which defaults to the
+  world-readable `shared` — so the exposure is to the person who uploaded it
+
+A filename check was considered and rejected: a name says nothing about its
+contents, renaming defeats it, and it would refuse legitimate uploads such as
+`.env.example` in exchange for a check anyone can step around.
+
 ### Still outstanding
 
 These need a deployment and are not in the table above:
